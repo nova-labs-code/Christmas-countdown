@@ -1,7 +1,9 @@
+
 "use strict";
 
-const CACHE_NAME = "christmas-radio-v3";
-const AUDIO_CACHE = "christmas-radio-audio-v3";
+const CACHE_NAME = "christmas-radio-v4";
+const AUDIO_CACHE = "christmas-radio-audio-v4";
+const STAGING_CACHE = "christmas-radio-audio-staging-v4";
 
 const SPEECH_PATH = "./songs/speech.mp3";
 const DURATIONS_PATH = "./songs/durations.json";
@@ -23,10 +25,6 @@ function scopedURL(path) {
     return new URL(path, self.registration.scope).href;
 }
 
-/*
- * Manifests are always served network-first so every
- * device sees the same playlist and interruption list.
- */
 function isManifest(url) {
     return url.pathname.endsWith("/durations.json") ||
            url.pathname.endsWith("/interruptions.json");
@@ -77,7 +75,8 @@ self.addEventListener("activate", event => {
                 .filter(key =>
                     key.startsWith("christmas-radio-") &&
                     key !== CACHE_NAME &&
-                    key !== AUDIO_CACHE
+                    key !== AUDIO_CACHE &&
+                    key !== STAGING_CACHE
                 )
                 .map(key => caches.delete(key))
         );
@@ -86,107 +85,162 @@ self.addEventListener("activate", event => {
     })());
 });
 
+/* =====================================================
+   AUDIO CACHE JOBS
 
-/* =========================================
-   AUDIO CACHING
+   Normal caching:
+   - Keep existing cached files.
+   - Download missing files.
 
-   CACHE_RADIO_AUDIO
-     Downloads only the files not cached yet.
-
-   REFRESH_RADIO_AUDIO
-     Used when songs or durations changed.
-     Deletes the whole audio cache (including
-     removed songs) and downloads everything
-     again, bypassing the browser HTTP cache.
-
-   Jobs run one at a time so a normal caching
-   run can never race a refresh.
-========================================= */
+   Refresh:
+   - Download everything into a staging cache.
+   - Preserve the old cache if any file fails.
+   - Replace the old cache only after a successful download.
+   ===================================================== */
 
 let cacheJob = Promise.resolve();
 
-async function runCacheJob(files, refresh, signature) {
-    if (refresh) {
-        await caches.delete(AUDIO_CACHE);
-
-        // Drop stale copies kept in the core cache too
-        const coreCache = await caches.open(CACHE_NAME);
-
-        await coreCache.delete(scopedURL(SPEECH_PATH));
-
-        // Re-fetch the manifests so the cached copies are current
-        for (const path of MANIFEST_PATHS) {
-            try {
-                const response = await fetch(
-                    scopedURL(path),
-                    { cache: "reload" }
-                );
-
-                if (response.ok && response.type === "basic") {
-                    await coreCache.put(scopedURL(path), response);
-                }
-            } catch (error) {
-                console.warn("Could not refresh manifest:", path, error);
-            }
-        }
-    }
-
-    const cache = await caches.open(AUDIO_CACHE);
-
+async function runCacheJob(files, refresh, signature, replyPort) {
     let completed = 0;
     let failed = 0;
 
-    for (const file of files) {
-        try {
-            const url = new URL(file, self.registration.scope);
+    const destinationName = refresh ? STAGING_CACHE : AUDIO_CACHE;
 
-            if (url.origin !== self.location.origin) {
-                failed++;
-                continue;
-            }
+    try {
+        if (refresh) {
+            await caches.delete(STAGING_CACHE);
+        }
 
-            if (!refresh) {
-                const cached = await cache.match(url.href);
+        const cache = await caches.open(destinationName);
 
-                if (cached) {
-                    completed++;
-                    continue;
+        for (const file of files) {
+            try {
+                const url = new URL(file, self.registration.scope);
+
+                if (url.origin !== self.location.origin) {
+                    throw new Error("External audio URLs are not permitted.");
                 }
+
+                if (!refresh) {
+                    const existing = await cache.match(url.href);
+
+                    if (existing) {
+                        completed++;
+                        continue;
+                    }
+                }
+
+                const response = await fetch(
+                    url.href,
+                    refresh ? { cache: "reload" } : { cache: "no-store" }
+                );
+
+                if (response.status !== 200 || response.type !== "basic") {
+                    throw new Error(`HTTP ${response.status}`);
+                }
+
+                await cache.put(url.href, response);
+                completed++;
+
+            } catch (error) {
+                failed++;
+                console.error("Could not cache audio:", file, error);
             }
 
-            const response = await fetch(
-                url.href,
-                refresh ? { cache: "reload" } : undefined
-            );
-
-            if (response.status !== 200 || response.type !== "basic") {
-                throw new Error(`HTTP ${response.status}`);
-            }
-
-            await cache.put(url.href, response);
-            completed++;
-
-            await notifyClients({
+            const progress = {
                 type: "RADIO_AUDIO_CACHE_PROGRESS",
                 completed,
                 total: files.length,
                 failed,
                 refreshed: refresh
-            });
-        } catch (error) {
-            failed++;
-            console.error("Could not cache audio:", file, error);
-        }
-    }
+            };
 
-    await notifyClients({
-        type: "RADIO_AUDIO_CACHE_FINISHED",
-        completed,
-        total: files.length,
-        failed,
-        refreshed: refresh,
-        signature: signature || ""
-    });
+            if (replyPort) {
+                replyPort.postMessage(progress);
+            }
+
+            await notifyClients(progress);
+        }
+
+        let refreshed = false;
+
+        if (refresh && failed === 0 && completed === files.length) {
+            // The replacement is complete. Switch caches only now.
+            await caches.delete(AUDIO_CACHE);
+
+            const staging = await caches.open(STAGING_CACHE);
+            const destination = await caches.open(AUDIO_CACHE);
+
+            for (const request of await staging.keys()) {
+                const response = await staging.match(request);
+
+                if (response) {
+                    await destination.put(request, response);
+                }
+            }
+
+            await caches.delete(STAGING_CACHE);
+            refreshed = true;
+
+            // Remove stale speech from the core cache.
+            const core = await caches.open(CACHE_NAME);
+            await core.delete(scopedURL(SPEECH_PATH));
+
+            // Refresh the cached manifests.
+            for (const path of MANIFEST_PATHS) {
+                try {
+                    const response = await fetch(
+                        scopedURL(path),
+                        { cache: "reload" }
+                    );
+
+                    if (response.ok && response.type === "basic") {
+                        await core.put(scopedURL(path), response);
+                    }
+                } catch (error) {
+                    console.warn("Could not refresh manifest:", path, error);
+                }
+            }
+        } else if (refresh) {
+            // Keep the old audio cache untouched.
+            await caches.delete(STAGING_CACHE);
+        }
+
+        const result = {
+            type: "RADIO_AUDIO_CACHE_FINISHED",
+            completed,
+            total: files.length,
+            failed,
+            refreshed,
+            signature: refreshed ? (signature || "") : ""
+        };
+
+        if (replyPort) {
+            replyPort.postMessage(result);
+            replyPort.close();
+        }
+
+        await notifyClients(result);
+
+    } catch (error) {
+        console.error("Audio cache job failed:", error);
+
+        if (refresh) {
+            await caches.delete(STAGING_CACHE);
+        }
+
+        const result = {
+            type: "RADIO_AUDIO_CACHE_ERROR",
+            message: error.message || "Audio caching failed."
+        };
+
+        if (replyPort) {
+            replyPort.postMessage(result);
+            replyPort.close();
+        }
+
+        await notifyClients(result);
+    }
 }
 
 self.addEventListener("message", event => {
@@ -195,52 +249,38 @@ self.addEventListener("message", event => {
     const isRefresh = data.type === "REFRESH_RADIO_AUDIO";
     const isNormal = data.type === "CACHE_RADIO_AUDIO";
 
-    if (!isRefresh && !isNormal) {
-        return;
-    }
+    if (!isRefresh && !isNormal) return;
+    if (!Array.isArray(data.files)) return;
 
-    if (!Array.isArray(data.files)) {
-        return;
-    }
+    const replyPort = event.ports && event.ports[0];
 
-    cacheJob = cacheJob
-        .then(() => runCacheJob(
+    cacheJob = cacheJob.then(() =>
+        runCacheJob(
             data.files,
             isRefresh,
-            typeof data.signature === "string" ? data.signature : ""
-        ))
-        .catch(error => {
-            console.error("Audio cache job failed:", error);
-        });
+            typeof data.signature === "string" ? data.signature : "",
+            replyPort
+        )
+    );
 
     event.waitUntil(cacheJob);
 });
 
-
-/* =========================================
+/* =====================================================
    FETCH
-========================================= */
+   ===================================================== */
 
 self.addEventListener("fetch", event => {
     const request = event.request;
 
-    if (request.method !== "GET") {
-        return;
-    }
+    if (request.method !== "GET") return;
 
     const url = new URL(request.url);
 
-    if (url.origin !== self.location.origin) {
-        return;
-    }
+    if (url.origin !== self.location.origin) return;
 
     /*
-     * Manifests (durations.json, interruptions.json):
-     * network first, so changes are always seen.
-     * Cached copy is used only when offline.
-     *
-     * This must be checked BEFORE the song check,
-     * because both files live inside /songs/.
+     * Manifests: network first, cached fallback.
      */
 
     if (isManifest(url)) {
@@ -248,19 +288,20 @@ self.addEventListener("fetch", event => {
             const cache = await caches.open(CACHE_NAME);
 
             try {
-                const response = await fetch(request, { cache: "no-store" });
+                const response = await fetch(request, {
+                    cache: "no-store"
+                });
 
                 if (response.ok && response.type === "basic") {
                     await cache.put(url.href, response.clone());
                 }
 
                 return response;
+
             } catch {
                 const cached = await cache.match(url.href);
 
-                if (cached) {
-                    return cached;
-                }
+                if (cached) return cached;
 
                 const fallback = url.pathname.endsWith("/interruptions.json")
                     ? '{"interruptions":[]}'
@@ -279,8 +320,7 @@ self.addEventListener("fetch", event => {
     }
 
     const isSong = url.pathname.includes("/songs/");
-    const isBackground =
-        url.pathname.endsWith("/christmas-background.jpg");
+    const isBackground = url.pathname.endsWith("/christmas-background.jpg");
     const isFavicon = url.pathname.endsWith("/favicon.ico");
 
     if (isSong || isBackground || isFavicon) {
@@ -299,8 +339,6 @@ self.addEventListener("fetch", event => {
                     const match = range.match(/bytes=(\d*)-(\d*)/);
 
                     if (match) {
-                        // Blob slices are lazy; reading the whole file into an
-                        // ArrayBuffer on every range request made playback stall
                         const blob = await cached.blob();
                         const size = blob.size;
 
@@ -348,11 +386,10 @@ self.addEventListener("fetch", event => {
             try {
                 const response = await fetch(request);
 
-                // Only complete (200) responses can be cached.
-                // Range requests return 206, which cache.put rejects.
                 if (response.status === 200 && response.type === "basic") {
-                    const destinationCache =
-                        isSong ? audioCache : coreCache;
+                    const destinationCache = isSong
+                        ? audioCache
+                        : coreCache;
 
                     try {
                         await destinationCache.put(
@@ -365,6 +402,7 @@ self.addEventListener("fetch", event => {
                 }
 
                 return response;
+
             } catch {
                 return new Response("This file is not available offline.", {
                     status: 503
@@ -376,8 +414,7 @@ self.addEventListener("fetch", event => {
     }
 
     /*
-     * Everything else (index.html and other pages):
-     * network first, cached copy only when offline.
+     * Everything else: network first, cached fallback.
      */
 
     event.respondWith((async () => {
@@ -390,22 +427,19 @@ self.addEventListener("fetch", event => {
             }
 
             return response;
+
         } catch {
             const cache = await caches.open(CACHE_NAME);
             const cached = await cache.match(url.href);
 
-            if (cached) {
-                return cached;
-            }
+            if (cached) return cached;
 
             if (request.mode === "navigate") {
                 const index = await cache.match(
                     new URL("./index.html", self.registration.scope).href
                 );
 
-                if (index) {
-                    return index;
-                }
+                if (index) return index;
             }
 
             return new Response("This page is not available offline.", {
