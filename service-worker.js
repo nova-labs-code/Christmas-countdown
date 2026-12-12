@@ -11,6 +11,8 @@ const INTERRUPTIONS_PATH = "./songs/interruptions.json";
 
 const MANIFEST_PATHS = [DURATIONS_PATH, INTERRUPTIONS_PATH];
 
+const SPEECH_TIMEOUT = 3000;
+
 const CORE_FILES = [
     "./",
     "./index.html",
@@ -30,6 +32,10 @@ function isManifest(url) {
            url.pathname.endsWith("/interruptions.json");
 }
 
+function isSpeech(url) {
+    return url.pathname.endsWith("/songs/speech.mp3");
+}
+
 async function notifyClients(message) {
     const clients = await self.clients.matchAll({
         type: "window",
@@ -40,6 +46,169 @@ async function notifyClients(message) {
         client.postMessage(message);
     }
 }
+
+/* =====================================================
+   AUDIO RANGE SUPPORT
+   ===================================================== */
+
+async function createRangeResponse(cached, request) {
+    const range = request.headers.get("Range");
+
+    if (!range) return cached;
+
+    const match = range.match(/bytes=(\d*)-(\d*)/);
+
+    if (!match) return cached;
+
+    const blob = await cached.blob();
+    const size = blob.size;
+
+    let start = match[1] ? Number(match[1]) : 0;
+    let end = match[2] ? Number(match[2]) : size - 1;
+
+    if (!match[1] && match[2]) {
+        const suffixLength = Number(match[2]);
+        start = Math.max(0, size - suffixLength);
+        end = size - 1;
+    }
+
+    if (start >= size || start > end) {
+        return new Response(null, {
+            status: 416,
+            headers: {
+                "Content-Range": `bytes */${size}`
+            }
+        });
+    }
+
+    end = Math.min(end, size - 1);
+
+    return new Response(
+        blob.slice(start, end + 1),
+        {
+            status: 206,
+            headers: {
+                "Content-Type":
+                    cached.headers.get("Content-Type") ||
+                    "audio/mpeg",
+                "Accept-Ranges": "bytes",
+                "Content-Range":
+                    `bytes ${start}-${end}/${size}`,
+                "Content-Length": String(end - start + 1)
+            }
+        }
+    );
+}
+
+/* =====================================================
+   SPEECH AUDIO
+
+   Network-first with a 3-second download deadline.
+
+   The deadline includes receiving the complete MP3,
+   not just receiving the response headers.
+
+   If the download takes longer than 3 seconds,
+   use the previously cached recording.
+   ===================================================== */
+
+async function fetchLatestSpeech(request, url) {
+    const audioCache = await caches.open(AUDIO_CACHE);
+    const coreCache = await caches.open(CACHE_NAME);
+
+    const cached =
+        await audioCache.match(url.href) ||
+        await coreCache.match(url.href);
+
+    // Offline: use the saved recording immediately.
+    if (!navigator.onLine) {
+        if (cached) {
+            return await createRangeResponse(cached, request);
+        }
+
+        return new Response(
+            "Speech audio is not available offline.",
+            { status: 503 }
+        );
+    }
+
+    const controller = new AbortController();
+
+    let timeout;
+    let downloadedResponse;
+
+    try {
+        timeout = setTimeout(() => {
+            controller.abort();
+        }, SPEECH_TIMEOUT);
+
+        const freshRequest = new Request(url.href, {
+            method: "GET",
+            cache: "no-store",
+            credentials: "same-origin",
+            signal: controller.signal
+        });
+
+        const response = await fetch(freshRequest);
+
+        if (
+            response.status !== 200 ||
+            response.type !== "basic"
+        ) {
+            throw new Error("Speech update returned an invalid response.");
+        }
+
+        // Read the entire MP3 before the 3-second deadline.
+        const audioData = await response.arrayBuffer();
+
+        if (controller.signal.aborted) {
+            throw new Error("Speech update exceeded 3 seconds.");
+        }
+
+        downloadedResponse = new Response(audioData, {
+            status: 200,
+            headers: response.headers
+        });
+
+    } catch (error) {
+        if (timeout) clearTimeout(timeout);
+
+        console.warn(
+            "Speech update unavailable within 3 seconds:",
+            error
+        );
+
+        if (cached) {
+            return await createRangeResponse(cached, request);
+        }
+
+        return new Response(
+            "Speech audio is not available.",
+            { status: 503 }
+        );
+
+    } finally {
+        if (timeout) clearTimeout(timeout);
+    }
+
+    // The complete new recording arrived in time.
+    // Update both caches independently of the download deadline.
+    try {
+        await audioCache.put(url.href, downloadedResponse.clone());
+        await coreCache.put(url.href, downloadedResponse.clone());
+    } catch (error) {
+        console.warn(
+            "Could not save updated speech audio:",
+            error
+        );
+    }
+
+    return await createRangeResponse(downloadedResponse, request);
+}
+
+/* =====================================================
+   INSTALL
+   ===================================================== */
 
 self.addEventListener("install", event => {
     event.waitUntil((async () => {
@@ -58,13 +227,21 @@ self.addEventListener("install", event => {
                     await cache.put(request, response);
                 }
             } catch (error) {
-                console.error("Could not cache website file:", file, error);
+                console.error(
+                    "Could not cache website file:",
+                    file,
+                    error
+                );
             }
         }
 
         await self.skipWaiting();
     })());
 });
+
+/* =====================================================
+   ACTIVATE
+   ===================================================== */
 
 self.addEventListener("activate", event => {
     event.waitUntil((async () => {
@@ -104,7 +281,9 @@ async function runCacheJob(files, refresh, signature, replyPort) {
     let completed = 0;
     let failed = 0;
 
-    const destinationName = refresh ? STAGING_CACHE : AUDIO_CACHE;
+    const destinationName = refresh
+        ? STAGING_CACHE
+        : AUDIO_CACHE;
 
     try {
         if (refresh) {
@@ -115,10 +294,21 @@ async function runCacheJob(files, refresh, signature, replyPort) {
 
         for (const file of files) {
             try {
-                const url = new URL(file, self.registration.scope);
+                const url = new URL(
+                    file,
+                    self.registration.scope
+                );
 
                 if (url.origin !== self.location.origin) {
-                    throw new Error("External audio URLs are not permitted.");
+                    throw new Error(
+                        "External audio URLs are not permitted."
+                    );
+                }
+
+                // Speech is updated separately by its own network-first handler.
+                if (isSpeech(url)) {
+                    completed++;
+                    continue;
                 }
 
                 if (!refresh) {
@@ -132,10 +322,15 @@ async function runCacheJob(files, refresh, signature, replyPort) {
 
                 const response = await fetch(
                     url.href,
-                    refresh ? { cache: "reload" } : { cache: "no-store" }
+                    refresh
+                        ? { cache: "reload" }
+                        : { cache: "no-store" }
                 );
 
-                if (response.status !== 200 || response.type !== "basic") {
+                if (
+                    response.status !== 200 ||
+                    response.type !== "basic"
+                ) {
                     throw new Error(`HTTP ${response.status}`);
                 }
 
@@ -144,7 +339,12 @@ async function runCacheJob(files, refresh, signature, replyPort) {
 
             } catch (error) {
                 failed++;
-                console.error("Could not cache audio:", file, error);
+
+                console.error(
+                    "Could not cache audio:",
+                    file,
+                    error
+                );
             }
 
             const progress = {
@@ -164,7 +364,11 @@ async function runCacheJob(files, refresh, signature, replyPort) {
 
         let refreshed = false;
 
-        if (refresh && failed === 0 && completed === files.length) {
+        if (
+            refresh &&
+            failed === 0 &&
+            completed === files.length
+        ) {
             // The replacement is complete. Switch caches only now.
             await caches.delete(AUDIO_CACHE);
 
@@ -184,6 +388,7 @@ async function runCacheJob(files, refresh, signature, replyPort) {
 
             // Remove stale speech from the core cache.
             const core = await caches.open(CACHE_NAME);
+
             await core.delete(scopedURL(SPEECH_PATH));
 
             // Refresh the cached manifests.
@@ -195,14 +400,20 @@ async function runCacheJob(files, refresh, signature, replyPort) {
                     );
 
                     if (response.ok && response.type === "basic") {
-                        await core.put(scopedURL(path), response);
+                        await core.put(
+                            scopedURL(path),
+                            response
+                        );
                     }
                 } catch (error) {
-                    console.warn("Could not refresh manifest:", path, error);
+                    console.warn(
+                        "Could not refresh manifest:",
+                        path,
+                        error
+                    );
                 }
             }
         } else if (refresh) {
-            // Keep the old audio cache untouched.
             await caches.delete(STAGING_CACHE);
         }
 
@@ -243,6 +454,10 @@ async function runCacheJob(files, refresh, signature, replyPort) {
     }
 }
 
+/* =====================================================
+   MESSAGES
+   ===================================================== */
+
 self.addEventListener("message", event => {
     const data = event.data || {};
 
@@ -258,7 +473,9 @@ self.addEventListener("message", event => {
         runCacheJob(
             data.files,
             isRefresh,
-            typeof data.signature === "string" ? data.signature : "",
+            typeof data.signature === "string"
+                ? data.signature
+                : "",
             replyPort
         )
     );
@@ -303,7 +520,9 @@ self.addEventListener("fetch", event => {
 
                 if (cached) return cached;
 
-                const fallback = url.pathname.endsWith("/interruptions.json")
+                const fallback = url.pathname.endsWith(
+                    "/interruptions.json"
+                )
                     ? '{"interruptions":[]}'
                     : '{"songs":[]}';
 
@@ -319,8 +538,22 @@ self.addEventListener("fetch", event => {
         return;
     }
 
+    /*
+     * Speech: network first with a 3-second deadline.
+     */
+
+    if (isSpeech(url)) {
+        event.respondWith(
+            fetchLatestSpeech(request, url)
+        );
+
+        return;
+    }
+
     const isSong = url.pathname.includes("/songs/");
-    const isBackground = url.pathname.endsWith("/christmas-background.jpg");
+    const isBackground = url.pathname.endsWith(
+        "/christmas-background.jpg"
+    );
     const isFavicon = url.pathname.endsWith("/favicon.ico");
 
     if (isSong || isBackground || isFavicon) {
@@ -333,51 +566,11 @@ self.addEventListener("fetch", event => {
                 await coreCache.match(url.href);
 
             if (cached) {
-                const range = request.headers.get("Range");
-
-                if (range && isSong) {
-                    const match = range.match(/bytes=(\d*)-(\d*)/);
-
-                    if (match) {
-                        const blob = await cached.blob();
-                        const size = blob.size;
-
-                        let start = match[1] ? Number(match[1]) : 0;
-                        let end = match[2] ? Number(match[2]) : size - 1;
-
-                        if (!match[1] && match[2]) {
-                            const suffixLength = Number(match[2]);
-                            start = Math.max(0, size - suffixLength);
-                            end = size - 1;
-                        }
-
-                        if (start >= size || start > end) {
-                            return new Response(null, {
-                                status: 416,
-                                headers: {
-                                    "Content-Range": `bytes */${size}`
-                                }
-                            });
-                        }
-
-                        end = Math.min(end, size - 1);
-
-                        return new Response(
-                            blob.slice(start, end + 1),
-                            {
-                                status: 206,
-                                headers: {
-                                    "Content-Type":
-                                        cached.headers.get("Content-Type") ||
-                                        "audio/mpeg",
-                                    "Accept-Ranges": "bytes",
-                                    "Content-Range":
-                                        `bytes ${start}-${end}/${size}`,
-                                    "Content-Length": String(end - start + 1)
-                                }
-                            }
-                        );
-                    }
+                if (request.headers.get("Range") && isSong) {
+                    return await createRangeResponse(
+                        cached,
+                        request
+                    );
                 }
 
                 return cached;
@@ -386,7 +579,10 @@ self.addEventListener("fetch", event => {
             try {
                 const response = await fetch(request);
 
-                if (response.status === 200 && response.type === "basic") {
+                if (
+                    response.status === 200 &&
+                    response.type === "basic"
+                ) {
                     const destinationCache = isSong
                         ? audioCache
                         : coreCache;
@@ -397,16 +593,21 @@ self.addEventListener("fetch", event => {
                             response.clone()
                         );
                     } catch (error) {
-                        console.warn("Could not store file:", url.href, error);
+                        console.warn(
+                            "Could not store file:",
+                            url.href,
+                            error
+                        );
                     }
                 }
 
                 return response;
 
             } catch {
-                return new Response("This file is not available offline.", {
-                    status: 503
-                });
+                return new Response(
+                    "This file is not available offline.",
+                    { status: 503 }
+                );
             }
         })());
 
@@ -423,7 +624,11 @@ self.addEventListener("fetch", event => {
 
             if (response.ok && response.type === "basic") {
                 const cache = await caches.open(CACHE_NAME);
-                await cache.put(url.href, response.clone());
+
+                await cache.put(
+                    url.href,
+                    response.clone()
+                );
             }
 
             return response;
@@ -436,15 +641,19 @@ self.addEventListener("fetch", event => {
 
             if (request.mode === "navigate") {
                 const index = await cache.match(
-                    new URL("./index.html", self.registration.scope).href
+                    new URL(
+                        "./index.html",
+                        self.registration.scope
+                    ).href
                 );
 
                 if (index) return index;
             }
 
-            return new Response("This page is not available offline.", {
-                status: 503
-            });
+            return new Response(
+                "This page is not available offline.",
+                { status: 503 }
+            );
         }
     })());
 });
