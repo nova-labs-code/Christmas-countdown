@@ -2056,7 +2056,6 @@ document.addEventListener("touchend", event => {
     }
 
     lastTouchEnd = now;
-
 }, { passive: false });
 
 ["gesturestart", "gesturechange", "gestureend"].forEach(eventName => {
@@ -2077,36 +2076,27 @@ const playButton = document.getElementById("playButton");
 const songNameElement = document.getElementById("songName");
 const upNextElement = document.getElementById("upNext");
 const countdownElement = document.getElementById("countdown");
-
 const countdownCard = document.querySelector(".card");
 
 /* =====================================================
    DOUBLE-TAP COUNTDOWN FOCUS MODE
-
-   Double-tap to show only the countdown & headings.
-   Double-tap again to restore everything.
    ===================================================== */
 
 let lastCountdownTap = 0;
-
 const DOUBLE_TAP_DELAY = 350;
 
 countdownElement.addEventListener("pointerup", event => {
-    if (event.pointerType === "mouse" && event.button !== 0) {
-        return;
-    }
+    if (event.pointerType === "mouse" && event.button !== 0) return;
 
     const now = Date.now();
 
     if (now - lastCountdownTap <= DOUBLE_TAP_DELAY) {
         countdownCard.classList.toggle("countdown-only");
-
         lastCountdownTap = 0;
         return;
     }
 
     lastCountdownTap = now;
-
 });
 
 /* =====================================================
@@ -2124,10 +2114,18 @@ const DURATION_TIMEOUT = 30000;
 
 const SIGNATURE_STORAGE_KEY = "christmasRadioContentSignature";
 
-// Fixed instant: midnight Eastern Standard Time (UTC-5)
 const RADIO_START = Date.parse("2025-12-01T00:00:00-05:00");
-
 const EASTERN_ZONE = "America/New_York";
+
+/* =====================================================
+   CACHE CONFIGURATION
+   ===================================================== */
+
+const MINIMUM_DOWNLOAD_SPEED_MBPS = 5;
+const SPEED_TEST_BYTES = 512 * 1024;
+
+let cacheStartedThisLoad = false;
+let cacheJobPromise = null;
 
 /* =====================================================
    STATE
@@ -2156,21 +2154,11 @@ let contentSignature = "";
 let segmentTimer = null;
 let driftStrikes = 0;
 
-// Total timeline length in whole milliseconds, and the rounded speech length.
 let totalPlaylistMs = 0;
 let speechMs = 0;
 
-// Learned per device: how long seek + play() takes to start (seconds).
-let startLatency = 0.3;
-
 /* =====================================================
    SERVER CLOCK
-
-   nowMs() is the time every calculation uses. It is the
-   device clock, corrected only when the device clock is
-   clearly wrong (more than 2 seconds away from the server).
-   The HTTP Date header only has 1-second resolution, so a
-   correct clock is never touched.
    ===================================================== */
 
 let clockOffset = 0;
@@ -2198,8 +2186,6 @@ async function syncClock() {
             if (!Number.isFinite(server)) continue;
 
             const rtt = t1 - t0;
-
-            // +500 centers the 1-second truncation of the Date header.
             const offset = server + 500 - (t0 + rtt / 2);
 
             if (!best || rtt < best.rtt) {
@@ -2213,7 +2199,7 @@ async function syncClock() {
             ? Math.round(best.offset)
             : 0;
 
-        console.log("Clock offset applied (ms):", clockOffset);
+        console.log("Clock offset applied:", clockOffset);
 
     } catch (error) {
         console.warn("Could not sync clock:", error);
@@ -2221,13 +2207,126 @@ async function syncClock() {
 }
 
 /* =====================================================
+   CONNECTION CHECK
+
+   Wi-Fi is preferred when the browser identifies it.
+
+   On browsers without connection-type information,
+   perform a real download test using a cache-busted
+   range request for the background image.
+
+   This is a speed estimate, not proof of Wi-Fi.
+   ===================================================== */
+
+function getConnectionInformation() {
+    return navigator.connection ||
+        navigator.mozConnection ||
+        navigator.webkitConnection ||
+        null;
+}
+
+function isExplicitWiFi() {
+    const connection = getConnectionInformation();
+
+    return Boolean(
+        connection &&
+        typeof connection.type === "string" &&
+        connection.type.toLowerCase() === "wifi"
+    );
+}
+
+async function measureDownloadSpeed() {
+    if (!navigator.onLine) {
+        return 0;
+    }
+
+    const connection = getConnectionInformation();
+
+    if (
+        connection &&
+        Number.isFinite(connection.downlink) &&
+        connection.downlink > 0
+    ) {
+        return connection.downlink;
+    }
+
+    const url = new URL(
+        "./christmas-background.jpg?speedtest=" + Date.now(),
+        location.href
+    );
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+
+    try {
+        const started = performance.now();
+
+        const response = await fetch(url.href, {
+            cache: "no-store",
+            headers: {
+                Range: `bytes=0-${SPEED_TEST_BYTES - 1}`
+            },
+            signal: controller.signal
+        });
+
+        if (!response.ok) {
+            throw new Error("Speed test download failed.");
+        }
+
+        const buffer = await response.arrayBuffer();
+
+        const elapsedSeconds = Math.max(
+            0.001,
+            (performance.now() - started) / 1000
+        );
+
+        if (!buffer.byteLength) return 0;
+
+        return (buffer.byteLength * 8) / elapsedSeconds / 1000000;
+
+    } catch (error) {
+        console.warn("Connection speed test failed:", error);
+        return 0;
+
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+async function shouldCacheOnThisLoad() {
+    if (!navigator.onLine) {
+        console.log("Caching skipped: device is offline.");
+        return false;
+    }
+
+    if (isExplicitWiFi()) {
+        console.log("Wi-Fi detected. Audio caching is allowed.");
+        return true;
+    }
+
+    const speed = await measureDownloadSpeed();
+
+    console.log(
+        "Estimated connection speed:",
+        speed.toFixed(2),
+        "Mbps"
+    );
+
+    if (speed >= MINIMUM_DOWNLOAD_SPEED_MBPS) {
+        console.log("Connection is fast enough for caching.");
+        return true;
+    }
+
+    console.log("Caching skipped: connection is too slow.");
+    return false;
+}
+
+/* =====================================================
    TIME FORMAT
    ===================================================== */
 
 function formatTime(seconds) {
-    if (!Number.isFinite(seconds) || seconds < 0) {
-        return "0:00";
-    }
+    if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
 
     seconds = Math.floor(seconds);
 
@@ -2240,21 +2339,10 @@ function formatTime(seconds) {
     }
 
     return `${minutes}:${String(remainingSeconds).padStart(2, "0")}`;
-
 }
 
 /* =====================================================
    EASTERN TIME CONVERSION
-
-   Interruption dates use:
-   M/D/YYYY/h:mmam
-
-   Example:
-   1/1/2026/12:00am
-
-   This converts the specified Eastern local
-   time into an absolute timestamp. It also
-   accounts for daylight-saving time.
    ===================================================== */
 
 const easternPartsFormatter = new Intl.DateTimeFormat("en-US", {
@@ -2269,10 +2357,7 @@ const easternPartsFormatter = new Intl.DateTimeFormat("en-US", {
 });
 
 function getEasternParts(timestamp) {
-    const parts = easternPartsFormatter.formatToParts(
-        new Date(timestamp)
-    );
-
+    const parts = easternPartsFormatter.formatToParts(new Date(timestamp));
     const result = {};
 
     for (const part of parts) {
@@ -2282,22 +2367,12 @@ function getEasternParts(timestamp) {
     }
 
     return result;
-
 }
 
 function easternDateToTimestamp(year, month, day, hour, minute) {
-    const targetUTC = Date.UTC(
-        year,
-        month - 1,
-        day,
-        hour,
-        minute,
-        0
-    );
-
+    const targetUTC = Date.UTC(year, month - 1, day, hour, minute, 0);
     let candidate = targetUTC;
 
-    // Reconcile the desired Eastern clock time with its UTC offset.
     for (let i = 0; i < 4; i++) {
         const parts = getEasternParts(candidate);
 
@@ -2312,9 +2387,7 @@ function easternDateToTimestamp(year, month, day, hour, minute) {
 
         const difference = targetUTC - representedUTC;
 
-        if (difference === 0) {
-            break;
-        }
+        if (difference === 0) break;
 
         candidate += difference;
     }
@@ -2328,13 +2401,10 @@ function easternDateToTimestamp(year, month, day, hour, minute) {
         verified.hour !== hour ||
         verified.minute !== minute
     ) {
-        throw new Error(
-            "The interruption date is not a valid Eastern local time."
-        );
+        throw new Error("The interruption date is not a valid Eastern local time.");
     }
 
     return candidate;
-
 }
 
 function parseInterruptionDate(value) {
@@ -2345,9 +2415,7 @@ function parseInterruptionDate(value) {
     );
 
     if (!match) {
-        throw new Error(
-            `Invalid interruption date "${text}". Use M/D/YYYY/h:mmam.`
-        );
+        throw new Error(`Invalid interruption date "${text}". Use M/D/YYYY/h:mmam.`);
     }
 
     const month = Number(match[1]);
@@ -2364,9 +2432,7 @@ function parseInterruptionDate(value) {
         hour < 1 || hour > 12 ||
         minute < 0 || minute > 59
     ) {
-        throw new Error(
-            `Invalid interruption date "${text}".`
-        );
+        throw new Error(`Invalid interruption date "${text}".`);
     }
 
     if (meridiem === "am") {
@@ -2375,40 +2441,26 @@ function parseInterruptionDate(value) {
         hour = hour === 12 ? 12 : hour + 12;
     }
 
-    return easternDateToTimestamp(
-        year,
-        month,
-        day,
-        hour,
-        minute
-    );
-
+    return easternDateToTimestamp(year, month, day, hour, minute);
 }
 
 /* =====================================================
-   LOAD durations.json
+   LOAD JSON
    ===================================================== */
 
 async function fetchJSON(path) {
-    const response = await fetch(path, {
-        cache: "no-store"
-    });
+    const response = await fetch(path, { cache: "no-store" });
 
     if (!response.ok) {
-        throw new Error(
-            `Could not load ${path} (${response.status}).`
-        );
+        throw new Error(`Could not load ${path} (${response.status}).`);
     }
 
     return response.json();
-
 }
 
 function parseSongs(data) {
     if (!data || !Array.isArray(data.songs)) {
-        throw new Error(
-            "durations.json must contain a 'songs' array."
-        );
+        throw new Error("durations.json must contain a 'songs' array.");
     }
 
     const parsed = data.songs.map((entry, index) => {
@@ -2420,93 +2472,51 @@ function parseSongs(data) {
         const file = String(entry.file ?? "").trim();
         const duration = Number(entry.duration);
 
-        if (!name) {
-            throw new Error(`Song ${index + 1} is missing its name.`);
-        }
-
-        if (!file) {
-            throw new Error(
-                `"${name}" is missing its file in durations.json.`
-            );
-        }
-
+        if (!name) throw new Error(`Song ${index + 1} is missing its name.`);
+        if (!file) throw new Error(`"${name}" is missing its file.`);
         if (!Number.isFinite(duration) || duration <= 0) {
-            throw new Error(
-                `"${name}" has an invalid duration in durations.json.`
-            );
+            throw new Error(`"${name}" has an invalid duration.`);
         }
 
-        // Whole milliseconds: every device does identical integer math.
-        return { name, file, duration, ms: Math.round(duration * 1000) };
+        return {
+            name,
+            file,
+            duration,
+            ms: Math.round(duration * 1000)
+        };
     });
 
-    if (parsed.length === 0) {
+    if (!parsed.length) {
         throw new Error("durations.json contains no songs.");
     }
 
     return parsed;
-
 }
-
-/* =====================================================
-   LOAD interruptions.json
-
-   Format:
-   {
-       "interruptions": [
-           {
-               "date": "1/1/2026/12:00am",
-               "file": "new-year.mp3",
-               "duration": 30
-           }
-       ]
-   }
-
-   Duration is measured in seconds.
-   Files are stored in ./songs/.
-   ===================================================== */
 
 function parseInterruptions(data) {
     if (!data || !Array.isArray(data.interruptions)) {
-        throw new Error(
-            "interruptions.json must contain an 'interruptions' array."
-        );
+        throw new Error("interruptions.json must contain an 'interruptions' array.");
     }
 
     const parsed = data.interruptions.map((entry, index) => {
         if (!entry || typeof entry !== "object") {
-            throw new Error(
-                `Invalid interruption entry at index ${index}.`
-            );
+            throw new Error(`Invalid interruption entry at index ${index}.`);
         }
 
         const file = String(entry.file ?? "").trim();
         const date = String(entry.date ?? "").trim();
         const duration = Number(entry.duration);
 
-        if (!file) {
-            throw new Error(
-                `Interruption ${index + 1} is missing its file.`
-            );
-        }
-
-        if (!date) {
-            throw new Error(
-                `Interruption ${index + 1} is missing its date.`
-            );
-        }
-
+        if (!file) throw new Error(`Interruption ${index + 1} is missing its file.`);
+        if (!date) throw new Error(`Interruption ${index + 1} is missing its date.`);
         if (!Number.isFinite(duration) || duration <= 0) {
-            throw new Error(
-                `Interruption ${index + 1} has an invalid duration.`
-            );
+            throw new Error(`Interruption ${index + 1} has an invalid duration.`);
         }
 
         const start = parseInterruptionDate(date);
 
         const name = String(
-            entry.name ??
-            file.replace(/\.[^/.]+$/, "")
+            entry.name ?? file.replace(/\.[^/.]+$/, "")
         ).trim();
 
         return {
@@ -2522,104 +2532,58 @@ function parseInterruptions(data) {
     parsed.sort((a, b) => a.start - b.start);
 
     return parsed;
-
 }
 
 /* =====================================================
-   FIND ACTIVE INTERRUPTION
+   AUDIO METADATA
    ===================================================== */
 
-function findLiveInterruption(now = nowMs()) {
-    if (!interruptions.length) {
-        return null;
+function waitForAudioMetadata(audio) {
+    if (
+        audio.readyState >= 1 &&
+        Number.isFinite(audio.duration)
+    ) {
+        return Promise.resolve();
     }
 
-    for (let i = 0; i < interruptions.length; i++) {
-        const interruption = interruptions[i];
+    return new Promise((resolve, reject) => {
+        let finished = false;
 
-        if (
-            now >= interruption.start &&
-            now < interruption.end
-        ) {
-            return {
-                type: "interruption",
-                index: i,
-                offset: (now - interruption.start) / 1000,
-                length: interruption.duration,
-                name: interruption.name,
-                file: interruption.file
-            };
-        }
-    }
+        const timeout = setTimeout(() => {
+            finish(new Error("Audio metadata timed out."));
+        }, DURATION_TIMEOUT);
 
-    return null;
-
-}
-
-/* =====================================================
-   FIND NEXT INTERRUPTION BOUNDARY
-   ===================================================== */
-
-function findNextInterruptionBoundary(now = nowMs()) {
-    let next = Infinity;
-
-    for (const interruption of interruptions) {
-        if (interruption.start > now) {
-            next = Math.min(next, interruption.start);
+        function cleanup() {
+            clearTimeout(timeout);
+            audio.removeEventListener("loadedmetadata", onLoaded);
+            audio.removeEventListener("error", onError);
         }
 
-        if (interruption.end > now) {
-            next = Math.min(next, interruption.end);
+        function finish(error) {
+            if (finished) return;
+
+            finished = true;
+            cleanup();
+
+            if (error) reject(error);
+            else resolve();
         }
-    }
 
-    return next;
-
-}
-
-/* =====================================================
-   SCHEDULE INTERRUPTION BOUNDARY
-   ===================================================== */
-
-let interruptionBoundaryTimer = null;
-
-function scheduleInterruptionBoundary() {
-    clearTimeout(interruptionBoundaryTimer);
-
-    if (!radioPlaying || !metadataLoaded) {
-        return;
-    }
-
-    const boundary = findNextInterruptionBoundary();
-
-    if (!Number.isFinite(boundary)) {
-        return;
-    }
-
-    const delay = Math.max(
-        25,
-        boundary - nowMs() + 25
-    );
-
-    interruptionBoundaryTimer = setTimeout(() => {
-        if (radioPlaying) {
-            playLive();
+        function onLoaded() {
+            finish();
         }
-    }, delay);
 
+        function onError() {
+            finish(new Error("Could not load audio metadata."));
+        }
+
+        audio.addEventListener("loadedmetadata", onLoaded, { once: true });
+        audio.addEventListener("error", onError, { once: true });
+    });
 }
 
 /* =====================================================
    SPEECH DURATION
-
-   Measured from speech.mp3, then rounded UP to a whole
-   second so every browser and device ends up with the
-   exact same value (for example 11.42 and 11.69 both
-   become 12).
-
-   It never falls back to 0. If the file can't be
-   measured, the radio shows an error instead of playing
-   the wrong song on a shifted timeline.
    ===================================================== */
 
 async function loadSpeechDuration() {
@@ -2632,7 +2596,6 @@ async function loadSpeechDuration() {
     try {
         await waitForAudioMetadata(probe);
     } finally {
-        // Release the probe element afterwards.
         setTimeout(() => {
             probe.removeAttribute("src");
             probe.load();
@@ -2646,11 +2609,10 @@ async function loadSpeechDuration() {
     }
 
     return Math.ceil(measured);
-
 }
 
 /* =====================================================
-   CALCULATE PLAYLIST DURATION
+   PLAYLIST DURATION
    ===================================================== */
 
 function calculatePlaylistDuration() {
@@ -2661,10 +2623,7 @@ function calculatePlaylistDuration() {
     for (let i = 0; i < songs.length; i++) {
         ms += songs[i].ms;
 
-        if (
-            (i + 1) % SONGS_PER_SPEECH === 0 &&
-            speechMs > 0
-        ) {
+        if ((i + 1) % SONGS_PER_SPEECH === 0 && speechMs > 0) {
             ms += speechMs;
         }
     }
@@ -2672,29 +2631,19 @@ function calculatePlaylistDuration() {
     totalPlaylistMs = ms;
 
     return ms / 1000;
-
 }
 
 /* =====================================================
    CONTENT SIGNATURE
-
-   Includes everything that shapes the timeline, so a
-   stale page or stale data shows up as a mismatch.
    ===================================================== */
 
-function computeContentSignature(
-    loadedSongs,
-    speechSeconds,
-    loadedInterruptions
-) {
+function computeContentSignature(loadedSongs, speechSeconds, loadedInterruptions) {
     const songText = loadedSongs
         .map(song => `${song.file}|${song.name}|${song.duration}`)
         .join("\n");
 
     const interruptionText = loadedInterruptions
-        .map(item =>
-            `${item.date}|${item.file}|${item.name}|${item.duration}`
-        )
+        .map(item => `${item.date}|${item.file}|${item.name}|${item.duration}`)
         .sort()
         .join("\n");
 
@@ -2712,7 +2661,6 @@ function computeContentSignature(
     }
 
     return (hash >>> 0).toString(16) + "-" + text.length;
-
 }
 
 function getSavedSignature() {
@@ -2734,13 +2682,8 @@ function saveSignature(signature) {
    ===================================================== */
 
 async function loadDurations() {
-    if (metadataLoaded) {
-        return songs;
-    }
-
-    if (metadataLoadingPromise) {
-        return metadataLoadingPromise;
-    }
+    if (metadataLoaded) return songs;
+    if (metadataLoadingPromise) return metadataLoadingPromise;
 
     metadataLoadingPromise = (async () => {
         const [data, interruptionData] = await Promise.all([
@@ -2761,10 +2704,7 @@ async function loadDurations() {
 
         totalPlaylistDuration = calculatePlaylistDuration();
 
-        if (
-            !Number.isFinite(totalPlaylistDuration) ||
-            totalPlaylistDuration <= 0
-        ) {
+        if (!Number.isFinite(totalPlaylistDuration) || totalPlaylistDuration <= 0) {
             throw new Error("No valid playlist duration was found.");
         }
 
@@ -2772,28 +2712,20 @@ async function loadDurations() {
 
         console.log("Loaded songs:", songs.length);
         console.log("Loaded interruptions:", interruptions.length);
-        console.log("Speech duration (rounded):", speechDuration);
-        console.log(
-            "Total radio timeline:",
-            formatTime(totalPlaylistDuration),
-            totalPlaylistDuration
-        );
+        console.log("Speech duration:", speechDuration);
+        console.log("Total radio timeline:", formatTime(totalPlaylistDuration));
         console.log("Content signature:", contentSignature);
-        console.log("Total timeline (ms):", totalPlaylistMs);
 
         return songs;
 
     })().catch(error => {
         metadataLoaded = false;
         metadataLoadingPromise = null;
-
         console.error("Playlist loading failed:", error);
-
         throw error;
     });
 
     return metadataLoadingPromise;
-
 }
 
 /* =====================================================
@@ -2807,7 +2739,6 @@ const easternYearFormatter = new Intl.DateTimeFormat("en-US", {
 
 function updateCountdown() {
     const now = nowMs();
-
     const year = Number(easternYearFormatter.format(new Date(now)));
 
     let christmas = Date.parse(`${year}-12-25T00:00:00-05:00`);
@@ -2816,10 +2747,7 @@ function updateCountdown() {
         christmas = Date.parse(`${year + 1}-12-25T00:00:00-05:00`);
     }
 
-    const seconds = Math.max(
-        0,
-        Math.floor((christmas - now) / 1000)
-    );
+    const seconds = Math.max(0, Math.floor((christmas - now) / 1000));
 
     const days = Math.floor(seconds / 86400);
     const hours = Math.floor((seconds % 86400) / 3600);
@@ -2828,11 +2756,9 @@ function updateCountdown() {
 
     countdownElement.textContent =
         `${days}d ${hours}h ${minutes}m ${secs}s`;
-
 }
 
 updateCountdown();
-
 setInterval(updateCountdown, 1000);
 
 /* =====================================================
@@ -2857,75 +2783,37 @@ function setSnowDrift(snowflake, driftAmount) {
     };
 
     for (const [property, value] of Object.entries(positions)) {
-        snowflake.style.setProperty(
-            property,
-            `${value}px`
-        );
+        snowflake.style.setProperty(property, `${value}px`);
     }
-
 }
-
-/* =====================================================
-   CREATE SNOWFLAKES
-   ===================================================== */
 
 function createSnowflakes(container, amount) {
     for (let i = 0; i < amount; i++) {
         const snowflake = document.createElement("div");
 
         snowflake.className = "snowflake";
-        snowflake.textContent =
-            Math.random() > .5 ? "❄" : "•";
-
+        snowflake.textContent = Math.random() > .5 ? "❄" : "•";
         snowflake.style.left = `${Math.random() * 100}%`;
 
-        snowflake.style.setProperty(
-            "--size",
-            `${8 + Math.random() * 14}px`
-        );
-
-        snowflake.style.setProperty(
-            "--opacity",
-            `${.25 + Math.random() * .65}`
-        );
-
-        snowflake.style.setProperty(
-            "--duration",
-            `${7 + Math.random() * 12}s`
-        );
-
-        snowflake.style.setProperty(
-            "--delay",
-            `${-Math.random() * 15}s`
-        );
+        snowflake.style.setProperty("--size", `${8 + Math.random() * 14}px`);
+        snowflake.style.setProperty("--opacity", `${.25 + Math.random() * .65}`);
+        snowflake.style.setProperty("--duration", `${7 + Math.random() * 12}s`);
+        snowflake.style.setProperty("--delay", `${-Math.random() * 15}s`);
 
         setSnowDrift(snowflake, 50);
-
         container.appendChild(snowflake);
     }
-
 }
-
-/* =====================================================
-   CREATE CIRCLE SNOW
-   ===================================================== */
 
 function createCircleSnow(container, amount, depth) {
     for (let i = 0; i < amount; i++) {
         const snowflake = document.createElement("div");
 
-        snowflake.className =
-            `snowflake circle-snow ${depth}`;
-
+        snowflake.className = `snowflake circle-snow ${depth}`;
         snowflake.textContent = "•";
 
-        let minSize;
-        let maxSize;
-        let minOpacity;
-        let maxOpacity;
-        let minDuration;
-        let maxDuration;
-        let driftAmount;
+        let minSize, maxSize, minOpacity, maxOpacity;
+        let minDuration, maxDuration, driftAmount;
 
         if (depth === "far") {
             minSize = 3;
@@ -2935,7 +2823,6 @@ function createCircleSnow(container, amount, depth) {
             minDuration = 10;
             maxDuration = 20;
             driftAmount = 35;
-
         } else if (depth === "mid") {
             minSize = 5;
             maxSize = 11;
@@ -2944,7 +2831,6 @@ function createCircleSnow(container, amount, depth) {
             minDuration = 8;
             maxDuration = 16;
             driftAmount = 50;
-
         } else {
             minSize = 8;
             maxSize = 17;
@@ -2955,222 +2841,218 @@ function createCircleSnow(container, amount, depth) {
             driftAmount = 65;
         }
 
-        const size =
-            minSize + Math.random() * (maxSize - minSize);
-
-        const opacity =
-            minOpacity + Math.random() * (maxOpacity - minOpacity);
-
-        const duration =
-            minDuration + Math.random() * (maxDuration - minDuration);
+        const size = minSize + Math.random() * (maxSize - minSize);
+        const opacity = minOpacity + Math.random() * (maxOpacity - minOpacity);
+        const duration = minDuration + Math.random() * (maxDuration - minDuration);
 
         snowflake.style.left = `${Math.random() * 100}%`;
         snowflake.style.setProperty("--size", `${size}px`);
         snowflake.style.setProperty("--opacity", opacity);
         snowflake.style.setProperty("--duration", `${duration}s`);
-
-        snowflake.style.setProperty(
-            "--delay",
-            `${-Math.random() * duration}s`
-        );
-
-        snowflake.style.top =
-            `${-20 - Math.random() * 100}px`;
+        snowflake.style.setProperty("--delay", `${-Math.random() * duration}s`);
+        snowflake.style.top = `${-20 - Math.random() * 100}px`;
 
         setSnowDrift(snowflake, driftAmount);
 
-        let aboveChance;
-
-        if (depth === "far") {
-            aboveChance = .08;
-        } else if (depth === "mid") {
-            aboveChance = .40;
-        } else {
-            aboveChance = .70;
-        }
+        const aboveChance = depth === "far" ? .08 : depth === "mid" ? .40 : .70;
 
         if (Math.random() < aboveChance) {
-            document
-                .getElementById("snowAbove")
-                .appendChild(snowflake);
+            document.getElementById("snowAbove").appendChild(snowflake);
         } else {
             container.appendChild(snowflake);
         }
     }
-
 }
 
-/* =====================================================
-   INITIALIZE SNOW
-   ===================================================== */
+createSnowflakes(document.getElementById("snowFar"), 20);
+createSnowflakes(document.getElementById("snowMid"), 15);
+createSnowflakes(document.getElementById("snowNear"), 10);
 
-createSnowflakes(
-    document.getElementById("snowFar"),
-    20
-);
-
-createSnowflakes(
-    document.getElementById("snowMid"),
-    15
-);
-
-createSnowflakes(
-    document.getElementById("snowNear"),
-    10
-);
-
-createCircleSnow(
-    document.getElementById("snowFar"),
-    45,
-    "far"
-);
-
-createCircleSnow(
-    document.getElementById("snowMid"),
-    38,
-    "mid"
-);
-
-createCircleSnow(
-    document.getElementById("snowNear"),
-    28,
-    "near"
-);
+createCircleSnow(document.getElementById("snowFar"), 45, "far");
+createCircleSnow(document.getElementById("snowMid"), 38, "mid");
+createCircleSnow(document.getElementById("snowNear"), 28, "near");
 
 /* =====================================================
-   OFFLINE AUDIO CACHING
+   AUDIO CACHING
    ===================================================== */
+
+function waitForCacheCompletion(worker, message) {
+    return new Promise((resolve, reject) => {
+        const channel = new MessageChannel();
+
+        const timeout = setTimeout(() => {
+            channel.port1.close();
+            reject(new Error("Audio caching timed out."));
+        }, 30 * 60 * 1000);
+
+        channel.port1.onmessage = event => {
+            const data = event.data || {};
+
+            if (data.type === "RADIO_AUDIO_CACHE_FINISHED") {
+                clearTimeout(timeout);
+                channel.port1.close();
+                resolve(data);
+            }
+
+            if (data.type === "RADIO_AUDIO_CACHE_ERROR") {
+                clearTimeout(timeout);
+                channel.port1.close();
+                reject(new Error(data.message || "Audio caching failed."));
+            }
+        };
+
+        worker.postMessage(message, [channel.port2]);
+    });
+}
 
 async function cacheRadioAudio() {
+    if (cacheStartedThisLoad) return cacheJobPromise;
+
+    cacheStartedThisLoad = true;
+
     if (!("serviceWorker" in navigator)) {
         console.warn("Service workers are not supported.");
         return;
     }
 
-    try {
-        const registration =
-            serviceWorkerRegistration ||
-            await serviceWorkerPromise ||
-            await navigator.serviceWorker.ready;
+    cacheJobPromise = (async () => {
+        try {
+            const allowed = await shouldCacheOnThisLoad();
 
-        if (!registration) return;
+            if (!allowed) return;
 
-        const activeWorker =
-            registration.active ||
-            registration.waiting ||
-            registration.installing;
+            const registration =
+                serviceWorkerRegistration ||
+                await serviceWorkerPromise ||
+                await navigator.serviceWorker.ready;
 
-        if (!activeWorker) {
-            console.warn("No service worker is available.");
-            return;
-        }
+            if (!registration) return;
 
-        const startIndex = getDisplaySongIndex(findNormalLiveSegment());
+            const activeWorker =
+                registration.active ||
+                registration.waiting ||
+                registration.installing;
 
-        const songURLs = songs.map((_, i) => {
-            const song = songs[(startIndex + i) % songs.length];
-            return SONG_FOLDER + encodeURIComponent(song.file);
-        });
+            if (!activeWorker) return;
 
-        const interruptionURLs = interruptions.map(interruption => {
-            return SONG_FOLDER + encodeURIComponent(interruption.file);
-        });
+            const startIndex = getDisplaySongIndex(findNormalLiveSegment());
 
-        const files = [
-            songURLs[0],
-            ...(speechDuration > 0 ? [SPEECH_SRC] : []),
-            ...songURLs.slice(1),
-            ...interruptionURLs
-        ];
+            const songURLs = songs.map((_, i) => {
+                const song = songs[(startIndex + i) % songs.length];
+                return SONG_FOLDER + encodeURIComponent(song.file);
+            });
 
-        const contentChanged =
-            getSavedSignature() !== contentSignature;
+            const interruptionURLs = interruptions.map(interruption =>
+                SONG_FOLDER + encodeURIComponent(interruption.file)
+            );
 
-        if (contentChanged) {
-            activeWorker.postMessage({
-                type: "REFRESH_RADIO_AUDIO",
+            const files = [
+                ...songURLs,
+                ...(speechDuration > 0 ? [SPEECH_SRC] : []),
+                ...interruptionURLs
+            ];
+
+            const contentChanged =
+                getSavedSignature() !== contentSignature;
+
+            const message = {
+                type: contentChanged
+                    ? "REFRESH_RADIO_AUDIO"
+                    : "CACHE_RADIO_AUDIO",
                 files,
                 signature: contentSignature
-            });
+            };
 
             console.log(
-                "Playlist or interruptions changed. Re-caching all audio:",
-                files.length,
-                "files"
+                contentChanged
+                    ? "Refreshing radio audio cache."
+                    : "Checking radio audio cache."
             );
-        } else {
-            activeWorker.postMessage({
-                type: "CACHE_RADIO_AUDIO",
-                files
-            });
+
+            const result = await waitForCacheCompletion(
+                activeWorker,
+                message
+            );
 
             console.log(
-                "Offline audio caching requested:",
-                files.length,
-                "files"
-            );
-        }
-
-    } catch (error) {
-        console.error(
-            "Could not start offline caching:",
-            error
-        );
-    }
-
-}
-
-if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.addEventListener("message", event => {
-        const data = event.data || {};
-
-        if (data.type === "RADIO_AUDIO_CACHE_FINISHED") {
-            console.log(
-                `Audio caching finished: ${data.completed}/${data.total}` +
-                (data.failed ? `, ${data.failed} failed` : "")
+                `Audio caching finished: ${result.completed}/${result.total}; failures: ${result.failed}`
             );
 
-            if (data.refreshed && data.signature) {
-                saveSignature(data.signature);
+            if (result.refreshed && result.failed === 0 && result.signature) {
+                saveSignature(result.signature);
             }
-        }
-    });
 
+        } catch (error) {
+            console.error("Audio caching failed:", error);
+        }
+    })();
+
+    return cacheJobPromise;
 }
 
 /* =====================================================
    FIND LIVE SEGMENT
-
-   Interruptions take priority over the
-   normal music and speech timeline.
    ===================================================== */
 
+function findLiveInterruption(now = nowMs()) {
+    for (let i = 0; i < interruptions.length; i++) {
+        const interruption = interruptions[i];
+
+        if (now >= interruption.start && now < interruption.end) {
+            return {
+                type: "interruption",
+                index: i,
+                offset: (now - interruption.start) / 1000,
+                length: interruption.duration,
+                name: interruption.name,
+                file: interruption.file
+            };
+        }
+    }
+
+    return null;
+}
+
+function findNextInterruptionBoundary(now = nowMs()) {
+    let next = Infinity;
+
+    for (const interruption of interruptions) {
+        if (interruption.start > now) next = Math.min(next, interruption.start);
+        if (interruption.end > now) next = Math.min(next, interruption.end);
+    }
+
+    return next;
+}
+
+let interruptionBoundaryTimer = null;
+
+function scheduleInterruptionBoundary() {
+    clearTimeout(interruptionBoundaryTimer);
+
+    if (!radioPlaying || !metadataLoaded) return;
+
+    const boundary = findNextInterruptionBoundary();
+
+    if (!Number.isFinite(boundary)) return;
+
+    const delay = Math.max(25, boundary - nowMs() + 25);
+
+    interruptionBoundaryTimer = setTimeout(() => {
+        if (radioPlaying) playLive();
+    }, delay);
+}
+
 function findLiveSegment() {
-    if (
-        !metadataLoaded ||
-        totalPlaylistDuration <= 0
-    ) {
-        return {
-            type: "song",
-            index: 0,
-            offset: 0,
-            length: 0
-        };
+    if (!metadataLoaded || totalPlaylistDuration <= 0) {
+        return { type: "song", index: 0, offset: 0, length: 0 };
     }
 
     const activeInterruption = findLiveInterruption();
 
-    if (activeInterruption) {
-        return activeInterruption;
-    }
+    if (activeInterruption) return activeInterruption;
 
     return findNormalLiveSegment();
-
 }
-
-/* =====================================================
-   DISPLAY SONG INDEX
-   ===================================================== */
 
 function getDisplaySongIndex(segment) {
     if (segment.type === "interruption") {
@@ -3182,38 +3064,18 @@ function getDisplaySongIndex(segment) {
     }
 
     return segment.index;
-
 }
 
 function getDisplayNextSongIndex(segment) {
-    return (
-        getDisplaySongIndex(segment) + 1
-    ) % songs.length;
+    return (getDisplaySongIndex(segment) + 1) % songs.length;
 }
 
-/* =====================================================
-   FIND NORMAL LIVE SEGMENT
-
-   This ignores interruptions and calculates
-   the underlying music/speech timeline.
-   ===================================================== */
-
 function findNormalLiveSegment() {
-    if (
-        !metadataLoaded ||
-        totalPlaylistMs <= 0
-    ) {
-        return {
-            type: "song",
-            index: 0,
-            offset: 0,
-            length: 0
-        };
+    if (!metadataLoaded || totalPlaylistMs <= 0) {
+        return { type: "song", index: 0, offset: 0, length: 0 };
     }
 
-    // One unbroken timeline that started at RADIO_START (Dec 1, 2025).
     const elapsedMs = Math.max(0, nowMs() - RADIO_START);
-
     const positionMs = Math.floor(elapsedMs) % totalPlaylistMs;
 
     let accumulated = 0;
@@ -3232,10 +3094,7 @@ function findNormalLiveSegment() {
 
         accumulated += durationMs;
 
-        if (
-            (i + 1) % SONGS_PER_SPEECH === 0 &&
-            speechMs > 0
-        ) {
+        if ((i + 1) % SONGS_PER_SPEECH === 0 && speechMs > 0) {
             if (positionMs < accumulated + speechMs) {
                 return {
                     type: "speech",
@@ -3249,32 +3108,21 @@ function findNormalLiveSegment() {
         }
     }
 
-    return {
-        type: "song",
-        index: 0,
-        offset: 0,
-        length: 0
-    };
-
+    return { type: "song", index: 0, offset: 0, length: 0 };
 }
 
 /* =====================================================
-   UPDATE RADIO UI
+   RADIO UI
    ===================================================== */
 
 function updateRadioUI(segment) {
     if (!songs.length) return;
 
     if (segment.type === "interruption") {
-        songNameElement.textContent =
-            segment.name || "Scheduled Interruption";
+        songNameElement.textContent = segment.name || "Scheduled Interruption";
 
-        const nextSong = findNormalLiveSegment();
-
-        const nextIndex = getDisplayNextSongIndex(nextSong);
-
-        upNextElement.textContent =
-            songs[nextIndex].name;
+        const nextIndex = getDisplayNextSongIndex(findNormalLiveSegment());
+        upNextElement.textContent = songs[nextIndex].name;
 
         return;
     }
@@ -3287,9 +3135,7 @@ function updateRadioUI(segment) {
             ? "Christmas Radio Announcement"
             : songs[current].name;
 
-    upNextElement.textContent =
-        songs[next].name;
-
+    upNextElement.textContent = songs[next].name;
 }
 
 /* =====================================================
@@ -3297,13 +3143,7 @@ function updateRadioUI(segment) {
    ===================================================== */
 
 function updateLiveMediaSession() {
-    if (
-        !("mediaSession" in navigator) ||
-        !metadataLoaded ||
-        !songs.length
-    ) {
-        return;
-    }
+    if (!("mediaSession" in navigator) || !metadataLoaded || !songs.length) return;
 
     const segment = findLiveSegment();
 
@@ -3352,28 +3192,17 @@ function updateLiveMediaSession() {
             });
         }
     } catch {}
-
 }
-
-/* =====================================================
-   MEDIA SESSION SETUP
-   ===================================================== */
 
 function setupMediaSession() {
     if (!("mediaSession" in navigator)) return;
 
     try {
-        navigator.mediaSession.setActionHandler(
-            "play",
-            () => resumeLive()
-        );
+        navigator.mediaSession.setActionHandler("play", () => resumeLive());
     } catch {}
 
     try {
-        navigator.mediaSession.setActionHandler(
-            "pause",
-            pauseRadio
-        );
+        navigator.mediaSession.setActionHandler("pause", pauseRadio);
     } catch {}
 
     [
@@ -3384,99 +3213,19 @@ function setupMediaSession() {
         "seekto"
     ].forEach(action => {
         try {
-            navigator.mediaSession.setActionHandler(
-                action,
-                () => {}
-            );
+            navigator.mediaSession.setActionHandler(action, () => {});
         } catch {}
     });
-
 }
 
 setupMediaSession();
-
-/* =====================================================
-   AUDIO METADATA WAITING
-   ===================================================== */
-
-function waitForAudioMetadata(audio) {
-    if (
-        audio.readyState >= 1 &&
-        Number.isFinite(audio.duration)
-    ) {
-        return Promise.resolve();
-    }
-
-    return new Promise((resolve, reject) => {
-        let finished = false;
-
-        const timeout = setTimeout(() => {
-            finish(
-                new Error("Audio metadata timed out.")
-            );
-        }, DURATION_TIMEOUT);
-
-        function cleanup() {
-            clearTimeout(timeout);
-
-            audio.removeEventListener(
-                "loadedmetadata",
-                onLoaded
-            );
-
-            audio.removeEventListener(
-                "error",
-                onError
-            );
-        }
-
-        function finish(error) {
-            if (finished) return;
-
-            finished = true;
-            cleanup();
-
-            if (error) {
-                reject(error);
-            } else {
-                resolve();
-            }
-        }
-
-        function onLoaded() {
-            finish();
-        }
-
-        function onError() {
-            finish(
-                new Error("Could not load audio metadata.")
-            );
-        }
-
-        audio.addEventListener(
-            "loadedmetadata",
-            onLoaded,
-            { once: true }
-        );
-
-        audio.addEventListener(
-            "error",
-            onError,
-            { once: true }
-        );
-    });
-
-}
 
 /* =====================================================
    LOAD AUDIO
    ===================================================== */
 
 async function loadAudio(audio, src) {
-    const absoluteURL = new URL(
-        src,
-        location.href
-    ).href;
+    const absoluteURL = new URL(src, location.href).href;
 
     if (audio.src !== absoluteURL) {
         audio.src = src;
@@ -3484,12 +3233,37 @@ async function loadAudio(audio, src) {
     }
 
     await waitForAudioMetadata(audio);
-
 }
 
-/* =====================================================
-   SEEK AND WAIT UNTIL THE SEEK FINISHES
-   ===================================================== */
+async function loadSong(index) {
+    const song = songs[index];
+
+    if (!song || !song.file) {
+        throw new Error(`Song ${index + 1} is missing its file.`);
+    }
+
+    await loadAudio(
+        musicAudio,
+        SONG_FOLDER + encodeURIComponent(song.file)
+    );
+}
+
+async function loadSpeech() {
+    await loadAudio(speechAudio, SPEECH_SRC);
+}
+
+async function loadInterruption(index) {
+    const interruption = interruptions[index];
+
+    if (!interruption || !interruption.file) {
+        throw new Error(`Interruption ${index + 1} is missing its file.`);
+    }
+
+    await loadAudio(
+        interruptionAudio,
+        SONG_FOLDER + encodeURIComponent(interruption.file)
+    );
+}
 
 function seekAudio(audio, time) {
     return new Promise(resolve => {
@@ -3522,58 +3296,8 @@ function seekAudio(audio, time) {
         const timer = setTimeout(finish, 5000);
 
         audio.addEventListener("seeked", finish);
-
         audio.currentTime = target;
     });
-
-}
-
-/* =====================================================
-   LOAD SONG
-   ===================================================== */
-
-async function loadSong(index) {
-    const song = songs[index];
-
-    if (!song || !song.file) {
-        throw new Error(
-            `Song ${index + 1} is missing its file.`
-        );
-    }
-
-    await loadAudio(
-        musicAudio,
-        SONG_FOLDER + encodeURIComponent(song.file)
-    );
-
-}
-
-/* =====================================================
-   LOAD SPEECH
-   ===================================================== */
-
-async function loadSpeech() {
-    await loadAudio(speechAudio, SPEECH_SRC);
-}
-
-/* =====================================================
-   LOAD INTERRUPTION
-   ===================================================== */
-
-async function loadInterruption(index) {
-    const interruption = interruptions[index];
-
-    if (!interruption || !interruption.file) {
-        throw new Error(
-            `Interruption ${index + 1} is missing its file.`
-        );
-    }
-
-    await loadAudio(
-        interruptionAudio,
-        SONG_FOLDER + encodeURIComponent(interruption.file)
-    );
-
 }
 
 /* =====================================================
@@ -3590,37 +3314,21 @@ function updatePlayButton() {
     }
 }
 
-/* =====================================================
-   SEGMENT TIMER
-   ===================================================== */
-
 function scheduleAfterSegment(live) {
     clearTimeout(segmentTimer);
 
-    const remaining = Math.max(
-        0.1,
-        (live.length || 0) - live.offset
-    );
+    const remaining = Math.max(0.1, (live.length || 0) - live.offset);
 
     segmentTimer = setTimeout(() => {
-        if (radioPlaying) {
-            playLive();
-        }
+        if (radioPlaying) playLive();
     }, remaining * 1000 + 50);
-
 }
-
-/* =====================================================
-   LOAD THE CURRENT LIVE SEGMENT
-   ===================================================== */
 
 async function prepareSegment(segment) {
     if (segment.type === "interruption") {
         musicAudio.pause();
         speechAudio.pause();
-
         await loadInterruption(segment.index);
-
         return interruptionAudio;
     }
 
@@ -3628,23 +3336,14 @@ async function prepareSegment(segment) {
 
     if (segment.type === "speech") {
         musicAudio.pause();
-
         await loadSpeech();
-
         return speechAudio;
     }
 
     speechAudio.pause();
-
     await loadSong(segment.index);
-
     return musicAudio;
-
 }
-
-/* =====================================================
-   SEGMENT KEY
-   ===================================================== */
 
 function getSegmentKey(segment) {
     return `${segment.type}:${segment.index}`;
@@ -3661,35 +3360,29 @@ async function playLive() {
 
     clearTimeout(segmentTimer);
 
+    let retryAfterChange = false;
+
     try {
         await loadDurations();
 
         let segment;
         let audio = null;
 
-        // Keep checking the live timeline while files load.
         for (let attempt = 0; attempt < 5; attempt++) {
             segment = findLiveSegment();
-
             audio = await prepareSegment(segment);
 
             const check = findLiveSegment();
 
-            if (
-                getSegmentKey(check) === getSegmentKey(segment)
-            ) {
+            if (getSegmentKey(check) === getSegmentKey(segment)) {
                 segment = check;
                 break;
             }
         }
 
-        // Recalculate the actual position after loading.
         const live = findLiveSegment();
 
-        if (
-            getSegmentKey(live) !==
-            getSegmentKey(segment)
-        ) {
+        if (getSegmentKey(live) !== getSegmentKey(segment)) {
             audio = await prepareSegment(live);
         }
 
@@ -3704,88 +3397,77 @@ async function playLive() {
         driftStrikes = 0;
 
         updatePlayButton();
-
         scheduleInterruptionBoundary();
 
-        // The actual file may be shorter than its scheduled duration.
         if (live.offset >= audio.duration - 0.25) {
-            console.warn(
-                "Audio is shorter than its scheduled duration:",
-                audio.src
-            );
-
+            console.warn("Audio is shorter than its scheduled duration:", audio.src);
             scheduleAfterSegment(live);
             return;
         }
 
-        // Start slightly ahead to make up for how long this device takes to begin playing.
-        await seekAudio(audio, live.offset + startLatency);
+        // Seek to the current timeline position without adding latency.
+        const beforeSeek = findLiveSegment();
 
-        // The timeline might have changed during the seek.
-        const afterSeek = findLiveSegment();
-
-        if (
-            getSegmentKey(afterSeek) !==
-            currentSegmentKey
-        ) {
-            await playLive();
+        if (getSegmentKey(beforeSeek) !== currentSegmentKey) {
+            retryAfterChange = true;
             return;
         }
 
-        const playStarted = performance.now();
+        await seekAudio(audio, beforeSeek.offset);
+
+        const beforePlay = findLiveSegment();
+
+        if (getSegmentKey(beforePlay) !== currentSegmentKey) {
+            retryAfterChange = true;
+            return;
+        }
+
+        // Recalculate once more because seeking can take time.
+        if (Math.abs(audio.currentTime - beforePlay.offset) > 0.5) {
+            await seekAudio(audio, beforePlay.offset);
+        }
 
         await audio.play();
 
-        // Learn how long starting takes on this device (smoothed and capped).
-        const measuredLatency =
-            (performance.now() - playStarted) / 1000;
+        const afterPlay = findLiveSegment();
 
-        startLatency = Math.min(
-            3,
-            startLatency * 0.5 + measuredLatency * 0.5
-        );
+        if (getSegmentKey(afterPlay) !== currentSegmentKey) {
+            retryAfterChange = true;
+            return;
+        }
 
-        // Compensate for the time spent seeking and starting.
-        const after = findLiveSegment();
-
-        if (
-            getSegmentKey(after) === currentSegmentKey &&
-            Math.abs(audio.currentTime - after.offset) > 0.4
-        ) {
-            await seekAudio(audio, after.offset + startLatency);
+        if (Math.abs(audio.currentTime - afterPlay.offset) > 1.2) {
+            await seekAudio(audio, afterPlay.offset);
         }
 
         updateLiveMediaSession();
 
         try {
-            navigator.mediaSession.playbackState =
-                "playing";
+            navigator.mediaSession.playbackState = "playing";
         } catch {}
 
     } catch (error) {
-        console.error(
-            "Could not start live radio:",
-            error
-        );
+        console.error("Could not start live radio:", error);
 
         radioPlaying = false;
-
         updatePlayButton();
 
-        songNameElement.textContent =
-            "Could not start radio";
-
-        upNextElement.textContent =
-            error.message;
+        songNameElement.textContent = "Could not start radio";
+        upNextElement.textContent = error.message;
 
     } finally {
         isChangingTrack = false;
-    }
 
+        if (retryAfterChange && radioPlaying) {
+            setTimeout(() => {
+                if (radioPlaying) playLive();
+            }, 0);
+        }
+    }
 }
 
 /* =====================================================
-   PAUSE RADIO
+   PAUSE / RESUME
    ===================================================== */
 
 function pauseRadio() {
@@ -3801,15 +3483,9 @@ function pauseRadio() {
     updatePlayButton();
 
     try {
-        navigator.mediaSession.playbackState =
-            "paused";
+        navigator.mediaSession.playbackState = "paused";
     } catch {}
-
 }
-
-/* =====================================================
-   RESUME RADIO
-   ===================================================== */
 
 async function resumeLive() {
     if (radioPlaying) return;
@@ -3819,12 +3495,7 @@ async function resumeLive() {
     interruptionAudio.pause();
 
     await playLive();
-
 }
-
-/* =====================================================
-   PLAY BUTTON
-   ===================================================== */
 
 playButton.addEventListener("click", async () => {
     if (radioPlaying) {
@@ -3849,7 +3520,6 @@ async function handleTrackEnded() {
     }
 
     await playLive();
-
 }
 
 musicAudio.addEventListener("ended", handleTrackEnded);
@@ -3863,22 +3533,15 @@ interruptionAudio.addEventListener("ended", handleTrackEnded);
 function retryLive() {
     if (!radioPlaying) return;
 
-    if (retryTimeout) {
-        clearTimeout(retryTimeout);
-    }
+    if (retryTimeout) clearTimeout(retryTimeout);
 
     if (retryCount >= 3) {
-        console.error(
-            "Radio stopped after repeated playback errors."
-        );
+        console.error("Radio stopped after repeated playback errors.");
 
         pauseRadio();
 
-        songNameElement.textContent =
-            "Radio playback stopped";
-
-        upNextElement.textContent =
-            "Please try playing again.";
+        songNameElement.textContent = "Radio playback stopped";
+        upNextElement.textContent = "Please try playing again.";
 
         return;
     }
@@ -3886,11 +3549,8 @@ function retryLive() {
     retryCount++;
 
     retryTimeout = setTimeout(() => {
-        if (radioPlaying) {
-            playLive();
-        }
+        if (radioPlaying) playLive();
     }, 1500);
-
 }
 
 musicAudio.addEventListener("error", retryLive);
@@ -3906,7 +3566,6 @@ async function syncRadio(force = false) {
 
     try {
         const live = findLiveSegment();
-
         const liveKey = getSegmentKey(live);
 
         if (liveKey !== currentSegmentKey) {
@@ -3930,16 +3589,14 @@ async function syncRadio(force = false) {
 
         if (audio.ended || audio.seeking) return;
 
-        const drift = Math.abs(
-            audio.currentTime - live.offset
-        );
+        const drift = Math.abs(audio.currentTime - live.offset);
 
         if (drift > 1.2) {
             driftStrikes++;
 
             if (driftStrikes >= 2 || force || drift > 4) {
                 driftStrikes = 0;
-                await seekAudio(audio, live.offset + startLatency);
+                await seekAudio(audio, live.offset);
             }
         } else {
             driftStrikes = 0;
@@ -3948,37 +3605,40 @@ async function syncRadio(force = false) {
         scheduleInterruptionBoundary();
 
     } catch (error) {
-        console.warn(
-            "Periodic synchronization failed:",
-            error
-        );
+        console.warn("Periodic synchronization failed:", error);
     }
-
 }
 
 setInterval(syncRadio, 1000);
 
-/* =====================================================
-   MEDIA SESSION POSITION
-   ===================================================== */
-
 setInterval(() => {
-    if (radioPlaying) {
-        updateLiveMediaSession();
-    }
+    if (radioPlaying) updateLiveMediaSession();
 }, 3000);
 
 /* =====================================================
    VISIBILITY SYNCHRONIZATION
    ===================================================== */
 
-document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-        syncClock();
+let visibilitySyncRunning = false;
+
+document.addEventListener("visibilitychange", async () => {
+    if (
+        document.visibilityState !== "visible" ||
+        visibilitySyncRunning
+    ) {
+        return;
+    }
+
+    visibilitySyncRunning = true;
+
+    try {
+        await syncClock();
 
         if (radioPlaying) {
-            syncRadio(true);
+            await syncRadio(true);
         }
+    } finally {
+        visibilitySyncRunning = false;
     }
 });
 
@@ -4001,7 +3661,6 @@ document.addEventListener("keydown", event => {
     if (blocked.includes(event.key)) {
         event.preventDefault();
     }
-
 });
 
 /* =====================================================
@@ -4018,11 +3677,8 @@ document.addEventListener("contextmenu", event => {
 
 updatePlayButton();
 
-songNameElement.textContent =
-    "Christmas Radio Ready";
-
-upNextElement.textContent =
-    "Loading playlist...";
+songNameElement.textContent = "Christmas Radio Ready";
+upNextElement.textContent = "Loading playlist...";
 
 /* =====================================================
    INITIALIZE RADIO
@@ -4031,39 +3687,29 @@ upNextElement.textContent =
 async function initializeRadio() {
     try {
         await syncClock();
-
         await loadDurations();
 
         const live = findLiveSegment();
 
-        currentSongIndex =
-            getDisplaySongIndex(live);
-
+        currentSongIndex = getDisplaySongIndex(live);
         currentSegmentType = live.type;
-
-        currentSegmentKey =
-            getSegmentKey(live);
+        currentSegmentKey = getSegmentKey(live);
 
         updateRadioUI(live);
         updateLiveMediaSession();
 
-        await cacheRadioAudio();
+        // Cache check happens once per page load.
+        // Playback is not interrupted while caching.
+        cacheRadioAudio();
 
         console.log("Christmas Radio is ready.");
 
     } catch (error) {
-        console.error(
-            "Radio initialization failed:",
-            error
-        );
+        console.error("Radio initialization failed:", error);
 
-        songNameElement.textContent =
-            "Radio unavailable";
-
-        upNextElement.textContent =
-            error.message;
+        songNameElement.textContent = "Radio unavailable";
+        upNextElement.textContent = error.message;
     }
-
 }
 
 initializeRadio();
@@ -4082,10 +3728,7 @@ window.addEventListener("beforeunload", () => {
     clearTimeout(segmentTimer);
     clearTimeout(interruptionBoundaryTimer);
 
-    if (retryTimeout) {
-        clearTimeout(retryTimeout);
-    }
-
+    if (retryTimeout) clearTimeout(retryTimeout);
 });
 
 </script>
